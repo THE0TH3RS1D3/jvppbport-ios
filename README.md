@@ -1,5 +1,10 @@
 # JVPPBPort (Jonnisvibes PPB Port)
 
+# this version is not Working, use https://github.com/THE0TH3RS1D3/jvppbport-freebufff
+
+
+
+
 A full-table static view port of *Pokémon Pinball: Ruby & Sapphire* (Game Boy
 Advance) for **Windows**, **Android** and (new, untested) **iPhone/iPad**, built on the
 [pret decompilation](https://github.com/pret/pokepinballrs).
