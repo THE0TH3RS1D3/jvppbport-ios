@@ -1,0 +1,203 @@
+# JVPPBPort for iPhone and iPad. Run on a Mac with Xcode (or just its command
+# line tools) installed, from the repo root, through the top Makefile:
+#
+#   make ios          build-JVPPBPort-ios/JVPPBPort.app        (a device, arm64)
+#   make ios-sim      build-JVPPBPort-ios-sim/JVPPBPort.app    (the iOS simulator)
+#   make ios-ipa      build-JVPPBPort-ios/JVPPBPort.ipa        (for sideloading tools)
+#
+# Needs: Xcode's command line tools (xcrun, clang, codesign), python3, and
+# cmake (brew install cmake) for SDL3. No ROM and no GBA toolchain, like the
+# other builds: the game's data is read from the player's own ROM at the first
+# start. See docs/IOS.md for installing and signing.
+#
+# How this differs from the Android build (JVPPBPort/Makefile):
+# - The game's C files go through the same steps (preproc, portrewrite.py),
+#   compiled with Apple's clang.
+# - The generated data layouts in JVPPBPort/gen/ are ELF assembly; machogen.py
+#   rewrites them for Apple's assembler. gMain and its aliases are made by a
+#   small program that runs on the Mac (the aliases need the real struct layout).
+# - SDL3 is a shared library (libSDL3.dylib) in the app's Frameworks folder,
+#   so the app and the table-picture jobs share one copy of it.
+# - There is no fork() on iOS. The table pictures are drawn by two more
+#   copies of the game, libjvppbjob0.dylib and libjvppbjob1.dylib, loaded by
+#   the app when needed (see gamedata.c). They are the same objects linked
+#   again, without ios.m.
+# - The finished folder is signed ad hoc (SIGN=-). To run on a device,
+#   sign with your own certificate and profile: SIGN="Apple Development: ..."
+#   PROFILE=path/to/file.mobileprovision, or hand the .ipa to a sideloading tool.
+
+IOS_SDK    ?= iphoneos
+MIN_IOS    ?= 14.0
+BUNDLE_ID  ?= com.jvppbport.ios
+SIGN       ?= -
+PROFILE    ?=
+
+ifeq ($(IOS_SDK),iphonesimulator)
+BUILD      := build-JVPPBPort-ios-sim
+TARGET_TRIPLE := arm64-apple-ios$(MIN_IOS)-simulator
+PLATFORM   := iPhoneSimulator
+else
+BUILD      := build-JVPPBPort-ios
+TARGET_TRIPLE := arm64-apple-ios$(MIN_IOS)
+PLATFORM   := iPhoneOS
+endif
+
+SDK_PATH   := $(shell xcrun --sdk $(IOS_SDK) --show-sdk-path)
+CC         := xcrun --sdk $(IOS_SDK) clang -target $(TARGET_TRIPLE) -isysroot $(SDK_PATH)
+HOSTCC     := xcrun --sdk macosx clang
+PREPROC    := tools/preproc/preproc
+GEN_SRC_DIR := JVPPBPort/gen
+APP        := $(BUILD)/JVPPBPort.app
+
+# Keep these in step with JVPPBPort/Makefile.
+SDL_VERSION := 3.4.22
+SDL_SHA256  := 60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427
+SDL_TAR  := $(BUILD)/sdl/SDL3-$(SDL_VERSION).tar.gz
+SDL_SRC  := $(BUILD)/sdl/SDL3-$(SDL_VERSION)
+SDL_INST := $(BUILD)/sdl/install
+SDL_DYLIB := $(SDL_INST)/lib/libSDL3.0.dylib
+
+PORT_VER := $(shell sed -n 's/^\#define PORT_VERSION "\(.*\)"/\1/p' JVPPBPort/include/version.h)
+
+# As Android: -fsigned-char and -ffp-contract=off compute exactly like the PC builds.
+WARN     := -Wno-incompatible-pointer-types -Wno-incompatible-function-pointer-types -Wno-int-conversion \
+            -Wno-implicit-function-declaration -Wno-return-mismatch -Wno-builtin-declaration-mismatch \
+            -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast -Wno-attributes -Wno-deprecated-non-prototype \
+            -Wno-unknown-warning-option
+CPPFLAGS := -std=gnu11 -DJVPPBPORT -include jvppbport_plat.h -iquote include -I JVPPBPORT_PLACEHOLDER -I $(SDL_INST)/include
+CPPFLAGS := $(subst JVPPBPORT_PLACEHOLDER,JVPPBPort/include,$(CPPFLAGS))
+# getenv becomes PortGetenv (portenv.c), so a table job can have settings of its own.
+PORTDEFS := -Dgetenv=PortGetenv
+CFLAGS   := -O2 -g -fPIC -fno-strict-aliasing -fwrapv -fcommon -fsigned-char -ffp-contract=off $(WARN)
+GAME_CPPFLAGS := -include jvppbport_layout.h
+
+GAME_SRCS := $(filter-out src/agb_sram.c,$(wildcard src/*.c))
+PORT_SRCS := $(filter-out JVPPBPort/src/iosjob.c,$(wildcard JVPPBPort/src/*.c))
+GAME_OBJS := $(patsubst src/%.c,$(BUILD)/game/%.o,$(GAME_SRCS))
+PORT_OBJS := $(patsubst JVPPBPort/src/%.c,$(BUILD)/port/%.o,$(PORT_SRCS)) $(BUILD)/port/ios.o
+JOB_PORT_OBJS := $(filter-out $(BUILD)/port/ios.o,$(PORT_OBJS)) $(BUILD)/port/iosjob.o
+DATA_NAMES := rom_1 rom_2 sound_data sound_data_2 rom_fixups
+GEN_OBJS := $(addprefix $(BUILD)/gen/,$(addsuffix .o,$(DATA_NAMES)) ram_syms.o ram_aliases.o wrap_rows.o)
+
+FRAMEWORKS := -framework UIKit -framework Foundation -framework AudioToolbox -framework CoreHaptics \
+              -framework UniformTypeIdentifiers
+RPATH_EXE  := -Wl,-rpath,@executable_path/Frameworks
+SDL_LINK   := -L$(SDL_INST)/lib -lSDL3
+
+.PHONY: all app ipa clean
+all: app
+app: $(APP)/JVPPBPort
+ipa: $(BUILD)/JVPPBPort.ipa
+
+# ---- SDL3 (shared) ----
+$(SDL_TAR):
+	@mkdir -p $(dir $@)
+	curl -sSL -o $@.tmp https://github.com/libsdl-org/SDL/releases/download/release-$(SDL_VERSION)/SDL3-$(SDL_VERSION).tar.gz
+	echo "$(SDL_SHA256)  $@.tmp" | shasum -a 256 -c --quiet
+	mv $@.tmp $@
+
+$(SDL_SRC)/CMakeLists.txt: $(SDL_TAR)
+	tar xzf $< -C $(BUILD)/sdl
+	touch $@
+
+$(SDL_DYLIB): $(SDL_SRC)/CMakeLists.txt
+	rm -rf $(BUILD)/sdl/cmake
+	cmake -S $(SDL_SRC) -B $(BUILD)/sdl/cmake -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=$(IOS_SDK) \
+	    -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=$(MIN_IOS) -DCMAKE_BUILD_TYPE=Release \
+	    -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_INSTALL_DOCS=OFF \
+	    -DCMAKE_INSTALL_PREFIX=$(abspath $(SDL_INST)) > $(BUILD)/sdl/cmake.log
+	cmake --build $(BUILD)/sdl/cmake -j8 > $(BUILD)/sdl/build.log
+	cmake --install $(BUILD)/sdl/cmake > /dev/null
+
+$(GAME_OBJS) $(PORT_OBJS) $(JOB_PORT_OBJS) $(GEN_OBJS): | $(SDL_DYLIB)
+
+# ---- the game's files ----
+$(BUILD)/game/%.o: src/%.c JVPPBPort/tools/portrewrite.py
+	@mkdir -p $(dir $@)
+	$(CC) -E $(CPPFLAGS) $(PORTDEFS) $(GAME_CPPFLAGS) -MMD -MP -MT $@ -MF $(BUILD)/game/$*.d $< -o $(BUILD)/game/$*.i
+	$(PREPROC) $(BUILD)/game/$*.i charmap.txt > $(BUILD)/game/$*.pp0.c
+	python3 JVPPBPort/tools/portrewrite.py $*.c $(BUILD)/game/$*.pp0.c $(BUILD)/game/$*.pp.c
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(PORTDEFS) -c -x c $(BUILD)/game/$*.pp.c -o $@
+
+$(BUILD)/port/%.o: JVPPBPort/src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(PORTDEFS) -MMD -MP -c $< -o $@
+
+# The Objective-C side (the app only; it doesn't use getenv).
+$(BUILD)/port/ios.o: JVPPBPort/src/ios.m
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -fobjc-arc -MMD -MP -c $< -o $@
+
+# wrap_rows.c uses game structs.
+$(BUILD)/gen/wrap_rows.o: $(GEN_SRC_DIR)/wrap_rows.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(PORTDEFS) $(GAME_CPPFLAGS) -c $< -o $@
+
+# ---- the generated data tables, for Apple's assembler (machogen.py) ----
+$(BUILD)/gen/%.s: $(GEN_SRC_DIR)/%.s JVPPBPort/tools/machogen.py
+	@mkdir -p $(dir $@)
+	python3 JVPPBPort/tools/machogen.py data $< $@
+
+$(BUILD)/gen/%.o: $(BUILD)/gen/%.s
+	$(CC) -c -x assembler $< -o $@
+
+# RAM variables, minus the ones the C code defines itself.
+$(BUILD)/gen/ram_syms.s: $(GEN_SRC_DIR)/ram_syms.s $(GAME_OBJS) $(PORT_OBJS) JVPPBPort/tools/machogen.py
+	@mkdir -p $(dir $@)
+	nm -g -U $(GAME_OBJS) $(PORT_OBJS) | awk 'NF == 3 && $$2 != "C" && $$2 != "U" { print $$3 }' | sed 's/^_//' > $(BUILD)/gen/c_defined.txt
+	python3 JVPPBPort/tools/machogen.py ram $< $(BUILD)/gen/c_defined.txt $@
+
+# gMain and the names that point into it: a program that runs on the Mac and
+# prints the assembly, using the real struct layout.
+$(BUILD)/gen/alias_gen.c: $(GEN_SRC_DIR)/ram_aliases.c JVPPBPort/tools/machogen.py
+	@mkdir -p $(dir $@)
+	python3 JVPPBPort/tools/machogen.py aliases $< $@
+
+$(BUILD)/gen/alias_gen: $(BUILD)/gen/alias_gen.c
+	$(HOSTCC) -std=gnu11 -DJVPPBPORT -include jvppbport_plat.h -iquote include -I JVPPBPort/include $(GAME_CPPFLAGS) $(WARN) -o $@ $<
+
+$(BUILD)/gen/ram_aliases.s: $(BUILD)/gen/alias_gen
+	$< > $@
+
+# A fingerprint of the program (gPortBuildId): the table pictures made at the
+# first start are retaken when it changes (see gamedata.c).
+$(BUILD)/gen/build_id.o: $(GAME_OBJS) $(PORT_OBJS) $(GEN_OBJS)
+	@mkdir -p $(dir $@)
+	printf 'const char gPortBuildId[64] = "%s";\n' $$(cat $^ | shasum | cut -c1-40) | $(CC) -c -x c - -o $@
+
+# ---- linking ----
+$(APP)/JVPPBPort: $(GAME_OBJS) $(PORT_OBJS) $(GEN_OBJS) $(BUILD)/gen/build_id.o $(BUILD)/jobs/libjvppbjob0.dylib \
+                  $(BUILD)/jobs/libjvppbjob1.dylib JVPPBPort/ios/Info.plist JVPPBPort/tools/makeicon.py
+	@mkdir -p $(APP)/Frameworks
+	$(CC) -o $@ $(GAME_OBJS) $(PORT_OBJS) $(GEN_OBJS) $(BUILD)/gen/build_id.o $(SDL_LINK) $(FRAMEWORKS) $(RPATH_EXE) -lm
+	cp $(SDL_DYLIB) $(APP)/Frameworks/libSDL3.0.dylib
+	cp $(BUILD)/jobs/libjvppbjob0.dylib $(BUILD)/jobs/libjvppbjob1.dylib $(APP)/Frameworks/
+	sed -e 's/@BUNDLE_ID@/$(BUNDLE_ID)/' -e 's/@VERSION@/$(PORT_VER)/' -e 's/@PLATFORM@/$(PLATFORM)/' \
+	    -e 's/@MIN_IOS@/$(MIN_IOS)/' JVPPBPort/ios/Info.plist > $(APP)/Info.plist
+	python3 JVPPBPort/tools/makeicon.py --ios 120 $(APP)/AppIcon60x60@2x.png
+	python3 JVPPBPort/tools/makeicon.py --ios 180 $(APP)/AppIcon60x60@3x.png
+	python3 JVPPBPort/tools/makeicon.py --ios 152 $(APP)/AppIcon76x76@2x.png
+	python3 JVPPBPort/tools/makeicon.py --ios 167 $(APP)/AppIcon83.5x83.5@2x.png
+	test -z "$(PROFILE)" || cp "$(PROFILE)" $(APP)/embedded.mobileprovision
+	codesign --force --sign "$(SIGN)" $(APP)/Frameworks/*.dylib
+	codesign --force --sign "$(SIGN)" $(APP)
+
+# The table picture jobs: the same objects again as dynamic libraries (each
+# its own install name, so each loads as an image of its own).
+$(BUILD)/jobs/libjvppbjob%.dylib: $(GAME_OBJS) $(JOB_PORT_OBJS) $(GEN_OBJS) $(BUILD)/gen/build_id.o
+	@mkdir -p $(dir $@)
+	$(CC) -dynamiclib -install_name @rpath/libjvppbjob$*.dylib -o $@ $(GAME_OBJS) $(JOB_PORT_OBJS) $(GEN_OBJS) \
+	    $(BUILD)/gen/build_id.o $(SDL_LINK) -Wl,-rpath,@loader_path -lm
+
+$(BUILD)/JVPPBPort.ipa: $(APP)/JVPPBPort
+	rm -rf $(BUILD)/Payload $@
+	mkdir -p $(BUILD)/Payload
+	cp -R $(APP) $(BUILD)/Payload/
+	cd $(BUILD) && zip -qry JVPPBPort.ipa Payload
+	rm -rf $(BUILD)/Payload
+
+$(GAME_OBJS) $(PORT_OBJS) $(JOB_PORT_OBJS) $(GEN_OBJS): JVPPBPort/Makefile.ios
+-include $(GAME_OBJS:.o=.d) $(PORT_OBJS:.o=.d)
+
+clean:
+	rm -rf build-JVPPBPort-ios build-JVPPBPort-ios-sim
