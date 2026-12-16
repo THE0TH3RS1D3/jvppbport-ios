@@ -1,6 +1,6 @@
 # JVPPBPort (Jonnisvibes PPB Port)
 
-# this version is not working, use https://github.com/THE0TH3RS1D3/jvppbport-freebufff
+# this version is not working, use https://github.com/THE0TH3RS1D3/jvppbport-ios-freebufff
 
 
 
