@@ -1,0 +1,59 @@
+# Builds the iPhone/iPad app on GitHub's Mac runners (see docs/IOS.md).
+# Artifacts: JVPPBPort-ios-ipa (device build, ad-hoc signed: hand it to
+# AltStore / SideStore / Sideloadly, which sign it again) and
+# JVPPBPort-ios-simulator (the .app for the iOS simulator, zipped).
+# No ROM is needed to build. Runs on every push and pull request, and by hand.
+name: iOS build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          brew install cmake || true
+          xcodebuild -version
+          cmake --version
+          python3 --version
+
+      # pret's preproc has -Werror; a newer clang may warn where the one it
+      # was written for didn't, so build it without.
+      - name: Build preproc
+        run: make -C tools/preproc CXX=clang++ CXXFLAGS="-std=c++11 -O2"
+
+      - name: Build device app and .ipa
+        run: make ios-ipa -j4
+
+      - name: Build simulator app
+        run: |
+          make ios-sim -j4
+          cd build-JVPPBPort-ios-sim
+          ditto -c -k --keepParent JVPPBPort.app JVPPBPort-simulator.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JVPPBPort-ios-ipa
+          path: build-JVPPBPort-ios/JVPPBPort.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JVPPBPort-ios-simulator
+          path: build-JVPPBPort-ios-sim/JVPPBPort-simulator.zip
+
+      # So a failed build can be read without a Mac.
+      - name: Upload SDL build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdl-build-logs
+          path: |
+            build-JVPPBPort-ios*/sdl/*.log
+          if-no-files-found: ignore
